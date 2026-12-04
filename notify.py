@@ -16,7 +16,24 @@ import subprocess
 import sys
 import threading
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+IS_WIN = os.name == "nt"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 0 on Linux: flag not used
+
+# Linux: pleasant freedesktop / distro sounds, first one found wins.
+_LINUX_SOUND_DIRS = (
+    "/usr/share/sounds/freedesktop/stereo",
+    "/usr/share/sounds/Yaru/stereo",
+    "/usr/share/sounds/ubuntu/stereo",
+    "/usr/share/sounds/gnome/default/alerts",
+    "/usr/share/sounds/Oxygen/stereo",
+)
+_LINUX_SOUND_NAMES = (
+    "message-new-instant.oga",
+    "complete.oga",
+    "message.oga",
+    "dialog-information.oga",
+    "bell.oga",
+)
 
 # ---------------------------------------------------------------------------
 # Sound: a pleasant Windows system sound instead of a raw beep.
@@ -40,7 +57,65 @@ def _find_sound(custom):
     return None
 
 
+def _find_sound_linux(custom):
+    if custom and os.path.isfile(custom):
+        return custom
+    for folder in _LINUX_SOUND_DIRS:
+        for name in _LINUX_SOUND_NAMES:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def _play_sound_linux(custom):
+    import shutil
+
+    path = _find_sound_linux(custom)
+    players = []
+    if path:
+        for exe in ("paplay", "pw-play", "ffplay"):
+            found = shutil.which(exe)
+            if found:
+                cmd = [found, path]
+                if exe == "ffplay":
+                    cmd = [found, "-nodisp", "-autoexit", "-loglevel", "quiet", path]
+                players.append(cmd)
+        if path.lower().endswith(".wav") and shutil.which("aplay"):
+            players.append([shutil.which("aplay"), "-q", path])
+    if shutil.which("canberra-gtk-play"):
+        players.append([shutil.which("canberra-gtk-play"), "-i", "complete"])
+    for cmd in players:
+        try:
+            done = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            if done.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            continue
+    try:  # last resort: terminal bell
+        _bell()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _bell():
+    for stream in (sys.__stdout__, sys.__stderr__):
+        if stream and stream.isatty():
+            stream.write("\a")
+            stream.flush()
+            return
+
+
 def _play_sound(custom):
+    if not IS_WIN:
+        _play_sound_linux(custom)
+        return
     try:
         import winsound
 
@@ -58,6 +133,14 @@ def _play_sound(custom):
 # Works with classic cmd (conhost), where GetConsoleWindow() is the real window.
 # ---------------------------------------------------------------------------
 def _flash_taskbar():
+    if not IS_WIN:
+        # Linux: a BEL makes most terminals (GNOME Terminal, Konsole, xfce4-terminal, kitty, ...)
+        # set the "urgent" hint, which makes the minimized window's taskbar entry blink.
+        try:
+            _bell()
+        except Exception:  # noqa: BLE001
+            pass
+        return
     try:
         import ctypes
         from ctypes import wintypes
@@ -99,28 +182,68 @@ def _pretty_location(loc):
     return f"{head} \u00b7 {rest}" if rest else head
 
 
+def _linux_workarea(right, bottom):
+    """Bottom-right corner of the primary monitor's usable area (best effort, X11/XWayland)."""
+    import re
+
+    try:
+        out = subprocess.run(
+            ["xrandr", "--query"], capture_output=True, text=True, timeout=2
+        ).stdout
+        mon = None
+        for line in out.splitlines():
+            if " connected" not in line:
+                continue
+            m = re.search(r"(\d+)x(\d+)\+(\d+)\+(\d+)", line)
+            if m and (mon is None or " primary" in line):
+                w, h, x, y = map(int, m.groups())
+                mon = (x + w, y + h)
+                if " primary" in line:
+                    break
+        if mon:
+            right, bottom = mon
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out = subprocess.run(
+            ["xprop", "-root", "_NET_WORKAREA"], capture_output=True, text=True, timeout=2
+        ).stdout
+        nums = [int(n) for n in re.findall(r"-?\d+", out.split("=", 1)[1])][:4]
+        if len(nums) == 4:
+            right = min(right, nums[0] + nums[2])
+            bottom = min(bottom, nums[1] + nums[3])  # leaves room for a bottom panel
+    except Exception:  # noqa: BLE001
+        pass
+    return right, bottom
+
+
 def _popup_main(location, hold_secs=1.6, ui=0.58):
     import math
     import time
     import tkinter as tk
 
-    try:
-        import ctypes
-
+    ctypes = None
+    scale = 1.0
+    if IS_WIN:
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp on scaled displays
+            import ctypes
+
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp on scaled displays
+            except Exception:  # noqa: BLE001
+                ctypes.windll.user32.SetProcessDPIAware()
+            scale = ctypes.windll.user32.GetDpiForSystem() / 96.0
         except Exception:  # noqa: BLE001
-            ctypes.windll.user32.SetProcessDPIAware()
-        scale = ctypes.windll.user32.GetDpiForSystem() / 96.0
-    except Exception:  # noqa: BLE001
-        ctypes = None
-        scale = 1.0
+            ctypes = None
+            scale = 1.0
 
     def S(v):
         return int(round(v * scale * ui))
 
     W, H = 452, 128  # design size (px at 100 % scaling)
-    KEY = "#010203"  # colour made transparent -> rounded outer corners
+    # Windows: this colour is made transparent -> rounded outer corners.
+    # Linux: Tk cannot do per-pixel transparency on X11, so it stays as a dark backdrop.
+    KEY = "#010203" if IS_WIN else "#06201c"
 
     G_L, G_R = (14, 88, 64), (7, 40, 34)  # card gradient, left -> right
     BORDER_A, BORDER_B = (30, 165, 108), (92, 245, 168)
@@ -140,10 +263,25 @@ def _popup_main(location, hold_secs=1.6, ui=0.58):
     root.attributes("-topmost", True)
     root.attributes("-alpha", 0.0)
     root.configure(bg=KEY)
-    try:
-        root.attributes("-transparentcolor", KEY)
-    except tk.TclError:
-        pass
+    if IS_WIN:
+        try:
+            root.attributes("-transparentcolor", KEY)
+        except tk.TclError:
+            pass
+    else:
+        scale = max(1.0, root.winfo_fpixels("1i") / 96.0)  # HiDPI
+
+    def font(size, bold):
+        if IS_WIN:
+            return ("Segoe UI Semibold" if bold else "Segoe UI", -size)
+        import tkinter.font as tkfont
+
+        fams = set(tkfont.families(root))
+        fam = next(
+            (f for f in ("Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans") if f in fams),
+            "TkDefaultFont",
+        )
+        return (fam, -size, "bold") if bold else (fam, -size)
 
     # Place inside the work area (respects the taskbar wherever it is docked).
     right, bottom = root.winfo_screenwidth(), root.winfo_screenheight() - S(48)
@@ -156,10 +294,14 @@ def _popup_main(location, hold_secs=1.6, ui=0.58):
                 right, bottom = rect.right, rect.bottom
         except Exception:  # noqa: BLE001
             pass
+    elif not IS_WIN:
+        right, bottom = _linux_workarea(right, bottom)
     margin = S(14)
     fx, fy = right - S(W) - margin, bottom - S(H) - margin
     travel = S(80)
     root.geometry(f"{S(W)}x{S(H)}+{fx + travel}+{fy}")
+    if not IS_WIN:
+        root.lift()
 
     cv = tk.Canvas(root, width=S(W), height=S(H), bg=KEY, highlightthickness=0, bd=0)
     cv.pack()
@@ -214,14 +356,14 @@ def _popup_main(location, hold_secs=1.6, ui=0.58):
 
     tx = cx + SH_W + S(24)
     cv.create_text(tx, S(52), text="VPN connected", anchor="w",
-                   font=("Segoe UI Semibold", -max(14, S(28))), fill=hexc(TEXT), tags="static")
+                   font=font(max(14, S(28)), True), fill=hexc(TEXT), tags="static")
     px, py = tx + S(8), S(81)
     cv.create_oval(px - S(7), py - S(10), px + S(7), py + S(4), fill=hexc(GREEN), outline="", tags="static")
     cv.create_polygon(px - S(6), py - S(3), px + S(6), py - S(3), px, py + S(10),
                       fill=hexc(GREEN), outline="", tags="static")
     cv.create_oval(px - S(3), py - S(6), px + S(3), py, fill=hexc(G_R), outline="", tags="static")
     cv.create_text(px + S(18), py, text=_pretty_location(location), anchor="w",
-                   font=("Segoe UI", -max(10, S(16))), fill=hexc(SUB), tags="static")
+                   font=font(max(10, S(16)), False), fill=hexc(SUB), tags="static")
 
     # ---- dynamic layer helpers -------------------------------------------
     def _build_shield():
@@ -375,13 +517,22 @@ def _spawn_popup(location, secs, ui):
         w = os.path.join(os.path.dirname(exe), "pythonw.exe")
         if os.path.isfile(w):
             exe = w
+    extra = {"creationflags": NO_WINDOW} if IS_WIN else {"start_new_session": True}
+    if not IS_WIN:
+        import importlib.util
+
+        if importlib.util.find_spec("tkinter") is None or not (
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        ):
+            _show_toast(location)  # no tkinter / no display server access: plain notification
+            return
     try:
         subprocess.Popen(
             [exe, os.path.abspath(__file__), "--popup", location or "", str(secs), str(ui)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
+            **extra,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -407,7 +558,33 @@ $n = [Windows.UI.Notifications.ToastNotification]::new($x)
 )
 
 
+def _show_toast_linux(location):
+    import shutil
+
+    title = "Expresso: VPN connected"
+    body = f"Server: {location}" if location else "Secure tunnel established"
+    cmd = None
+    if shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "Expresso", "-u", "critical", "-t", "6000", "-i", "network-vpn", title, body]
+    elif shutil.which("kdialog"):
+        cmd = ["kdialog", "--title", title, "--passivepopup", body, "6"]
+    if cmd:
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _show_toast(location):
+    if not IS_WIN:
+        _show_toast_linux(location)
+        return
     from config import APP_NAME
 
     env = dict(os.environ)
@@ -429,8 +606,6 @@ def _show_toast(location):
 # ---------------------------------------------------------------------------
 def notify_connected(location=None):
     """Call once, at the moment the VPN is confirmed connected."""
-    if os.name != "nt":
-        return
     from config import (
         NOTIFY_FLASH,
         NOTIFY_POPUP,
