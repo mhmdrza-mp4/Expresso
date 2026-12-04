@@ -72,6 +72,13 @@ from config import (
 # before it starts counting down to close the window.
 ACCEPTED = threading.Event()
 
+# Linux install locations of the ExpressVPN CLI (checked after PATH).
+LINUX_CANDIDATES = (
+    "/usr/bin/expressvpnctl",
+    "/usr/local/bin/expressvpnctl",
+    "/opt/expressvpn/bin/expressvpnctl",
+)
+
 # ============================================================
 #                    COLOR / DRAWING HELPERS
 # ============================================================
@@ -586,7 +593,8 @@ def find_cli():
         return "expressvpnctl", "ctl"
     if shutil.which("expressvpn"):
         return "expressvpn", "legacy"
-    for path in WIN_CANDIDATES:
+    candidates = WIN_CANDIDATES if sys.platform == "win32" else LINUX_CANDIDATES
+    for path in candidates:
         if Path(path).is_file():
             flavor = "ctl" if "expressvpnctl" in path.lower() else "legacy"
             return path, flavor
