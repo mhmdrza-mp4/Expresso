@@ -16,10 +16,13 @@ Expresso tests ExpressVPN servers for you, one by one, and stays connected to th
 - **Smart Ranking & Weighted Random Order:** Remembers every attempt in SQLite (`~/.expresso/history.db`), including latency and speed. Servers are tried in a weighted random order: fast, reliable ones usually come first, but the pick stays random and unknown servers still get a chance. Failing servers are benched with an exponential cool-down.
 - **Fast-Path:** Sometimes (50% by default) retries the last good server first, which skips listing all locations. A server that was weak last time is never used for this.
 - **Optional Traffic Verification:** Set `VERIFY_TRAFFIC = True` to probe multiple HTTPS endpoints and verify that your public IP changes before accepting a connection.
+- **Connect Notification:** When the tunnel comes up, plays a sound and shows a small animated card in the bottom-right corner, so you notice it even with the terminal minimized.
+- **Windows and Linux:** Same behavior on both. Linux support covers the ExpressVPN daemon start, the notification card, sound and an application-menu entry.
 - **Animated Terminal UI:** Built with [rich](https://github.com/Textualize/rich), featuring a live tunnel animation, stage timers, activity log, and server leaderboard.
 
 ## Requirements
 
+- Windows 10/11 or Linux
 - Python 3.9+
 - The ExpressVPN app installed, with its command-line tool available (`expressvpnctl` or `expressvpn`)
 - `rich`
@@ -28,12 +31,21 @@ Expresso tests ExpressVPN servers for you, one by one, and stays connected to th
 pip install rich
 ```
 
+Linux only (for the notification card and sound; all optional):
+
+```bash
+sudo apt install python3-tk libnotify-bin pulseaudio-utils
+```
+
+`python3-tk` draws the card, `libnotify-bin` provides the plain-notification fallback, and `pulseaudio-utils` provides `paplay` for the sound. Package names differ on other distributions.
+
 ## Usage
 
 ### 1. One-Click Launcher (Recommended for shortcuts)
 
 ```bash
-python launch.py
+python launch.py      # Windows
+python3 launch.py     # Linux
 ```
 
 - **When connected:** Disconnects right away and exits.
@@ -48,6 +60,18 @@ python expresso.py --reset-history  # forget what it has learned
 ```
 
 Press `Ctrl+C` while scanning to stop and clean up any half-open tunnel. Once connected, pressing `Ctrl+C` closes the window while leaving the VPN connected.
+
+### 3. Linux Application Menu
+
+To start Expresso from the application menu with the ExpressVPN icon instead of a terminal command, run this once from the project folder:
+
+```bash
+bash install-linux.sh
+```
+
+It writes `~/.local/share/applications/expresso.desktop`, pointing at this folder, and uses the ExpressVPN icon when it finds one (a generic VPN icon otherwise). If the project folder moves, run it again.
+
+On Linux the launcher starts the daemon with `systemctl start expressvpn-service` and falls back to opening `expressvpn-client`. If your install uses other names, edit `LINUX_SERVICES` and `LINUX_APP_NAMES` at the top of `launch.py`.
 
 ## How it works
 
@@ -79,6 +103,12 @@ Fine-tune behavior by editing the constants in `config.py`:
 | `CLOSE_AFTER` | `5` | Seconds to keep the window open after connecting |
 | `READY_TIMEOUT` | `60` | Max seconds to wait for the ExpressVPN service to start |
 
+## Linux Notes
+
+- The notification card has a dark rectangular backdrop on Linux. Tk cannot draw per-pixel transparency on X11, so the rounded transparent corners from Windows are not possible.
+- The taskbar flash is a terminal bell. If it beeps instead of blinking, set `NOTIFY_FLASH = False` in `config.py`.
+- On Wayland the card runs through XWayland, so its position can differ slightly between desktops.
+
 ## Disclaimer
 
-Expresso is an unofficial, independent tool. It is not affiliated with or endorsed by ExpressVPN. Use it at your own risk.
+Expresso is an unofficial, independent tool. It is not affiliated with or endorsed by ExpressVPN. Use it at your own risk.
