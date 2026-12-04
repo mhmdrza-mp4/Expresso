@@ -6,7 +6,8 @@ Expresso launcher - one process, fastest possible start.
   * VPN disconnected -> open ExpressVPN if needed, wait for its CLI, run Expresso,
                         and close the window CLOSE_AFTER seconds after the VPN is connected
 
-Usage (shortcut target):  py "C:\\path\\to\\launch.py"
+Usage (Windows shortcut target):  py "C:\\path\\to\\launch.py"
+Usage (Linux):                    python3 /path/to/launch.py   (or the expresso.desktop entry)
 Extra arguments are passed to Expresso (e.g. --demo).
 """
 
@@ -29,7 +30,18 @@ from config import (
     READY_TIMEOUT,
 )
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+IS_WIN = os.name == "nt"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 0 on Linux: the flag is simply not used
+
+# Linux: where the ExpressVPN CLI / daemon / desktop client live. Adjust if your install differs
+# (check with:  which expressvpnctl ; systemctl list-unit-files | grep -i express).
+LINUX_CTL_PATHS = (
+    "/usr/bin/expressvpnctl",
+    "/usr/local/bin/expressvpnctl",
+    "/opt/expressvpn/bin/expressvpnctl",
+)
+LINUX_SERVICES = ("expressvpn-service", "expressvpnd")
+LINUX_APP_NAMES = ("expressvpn-client",)
 PASSTHROUGH_FLAGS = ("--demo", "--reset-history", "-h", "--help")
 
 # Draw a lightweight logo the moment Python starts, while the heavy imports load.
@@ -126,6 +138,8 @@ def draw_splash():
         return False
     if os.name == "nt" and not os.environ.get("WT_SESSION"):
         return False  # classic console: no ANSI until rich enables it later
+    if not IS_WIN and os.environ.get("TERM") in ("linux", "dumb", None):
+        return False  # bare Linux console / no terminal type: no 24-bit colour
     try:
         cols, rows = os.get_terminal_size()
     except OSError:
@@ -171,7 +185,9 @@ def _fg(c, text, bold=False):
 
 def _enable_vt():
     """Make an old Windows console understand ANSI colours. True when it is ready."""
-    if os.name != "nt" or os.environ.get("WT_SESSION"):
+    if not IS_WIN:
+        return os.environ.get("TERM") not in ("linux", "dumb", None)
+    if os.environ.get("WT_SESSION"):
         return True
     try:
         import ctypes
@@ -397,12 +413,19 @@ def fail(message):
 
 
 def find_ctl():
+    import shutil
+
     for path in CTL_CANDIDATES:
         if os.path.isfile(path):
             return path
-    import shutil
-
-    return shutil.which("expressvpnctl")
+    found = shutil.which("expressvpnctl")
+    if found:
+        return found
+    if not IS_WIN:
+        for path in LINUX_CTL_PATHS:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
 
 
 def parse_state(proc):
@@ -453,20 +476,72 @@ def start_app(app_path):
     os.startfile(app_path)  # detached from this console (Windows only)
 
 
+def _spawn_detached(cmd):
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # survives this terminal closing
+        )
+        return True
+    except OSError:
+        return False
+
+
+def start_linux(step):
+    """Linux counterpart of "open the ExpressVPN app". The CLI only answers while the daemon runs.
+
+    step 0: ask systemd to start the daemon (never prompts for a password).
+    step 1: open the desktop client, which starts the daemon itself on some installs.
+    """
+    import shutil
+
+    if step == 0:
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            return False
+        for unit in LINUX_SERVICES:
+            try:
+                done = subprocess.run(
+                    [systemctl, "--no-ask-password", "start", unit],
+                    capture_output=True,
+                    timeout=20,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            if done.returncode == 0:
+                return True
+        return False
+
+    app = next((p for p in APP_CANDIDATES if os.path.isfile(p)), None)
+    if app:
+        return _spawn_detached([app])
+    for name in LINUX_APP_NAMES:
+        exe = shutil.which(name)
+        if exe:
+            return _spawn_detached([exe])
+    return False
+
+
 def start_and_wait(ctl):
     """Open ExpressVPN and wait until its CLI answers. Returns the first state seen."""
     set_status("starting ExpressVPN ...")
     used_fallback = False
-    app = next((p for p in APP_CANDIDATES if os.path.isfile(p)), None)
-    try:
-        if app:
-            start_app(app)
-        else:
+    if IS_WIN:
+        app = next((p for p in APP_CANDIDATES if os.path.isfile(p)), None)
+        try:
+            if app:
+                start_app(app)
+            else:
+                start_via_start_menu()
+                used_fallback = True
+        except OSError:
             start_via_start_menu()
             used_fallback = True
-    except OSError:
-        start_via_start_menu()
-        used_fallback = True
+    else:
+        start_linux(0)
 
     started = time.monotonic()
     while True:
@@ -475,9 +550,13 @@ def start_and_wait(ctl):
             return state
         elapsed = time.monotonic() - started
         if elapsed > READY_TIMEOUT:
-            fail(f"ExpressVPN not ready after {READY_TIMEOUT} s.")
+            hint = "" if IS_WIN else "\nCheck the daemon:  systemctl status expressvpn-service"
+            fail(f"ExpressVPN not ready after {READY_TIMEOUT} s.{hint}")
         if not used_fallback and elapsed > FALLBACK_AFTER:
-            start_via_start_menu()
+            if IS_WIN:
+                start_via_start_menu()
+            else:
+                start_linux(1)
             used_fallback = True
         time.sleep(POLL)
 
@@ -557,7 +636,11 @@ def main():
 
     ctl = find_ctl()
     if not ctl:
-        fail("expressvpnctl not found.")
+        fail(
+            "expressvpnctl not found."
+            if IS_WIN
+            else "expressvpnctl not found. Install ExpressVPN for Linux and make sure it is in PATH."
+        )
     os.environ["EXPRESSO_CTL"] = ctl  # lets expresso.py skip its own CLI search
 
     check = spawn_state_check(ctl)
