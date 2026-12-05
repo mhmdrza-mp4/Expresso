@@ -17,7 +17,7 @@ Expresso tests ExpressVPN servers for you, one by one, and stays connected to th
 - **Fast-Path:** Sometimes (50% by default) retries the last good server first, which skips listing all locations. A server that was weak last time is never used for this.
 - **Optional Traffic Verification:** Set `VERIFY_TRAFFIC = True` to probe multiple HTTPS endpoints and verify that your public IP changes before accepting a connection.
 - **Connect Notification:** When the tunnel comes up, plays a sound and shows a small animated card in the bottom-right corner, so you notice it even with the terminal minimized.
-- **Windows and Linux:** Same behavior on both. Linux support covers the ExpressVPN daemon start, the notification card, sound and an application-menu entry.
+- **Windows and Linux:** Same behavior on both. Each has a one-command installer that adds an Expresso entry with the ExpressVPN icon to the Start menu (Windows) or the application menu (Linux).
 - **Animated Terminal UI:** Built with [rich](https://github.com/Textualize/rich), featuring a live tunnel animation, stage timers, activity log, and server leaderboard.
 
 ## Requirements
@@ -31,13 +31,13 @@ Expresso tests ExpressVPN servers for you, one by one, and stays connected to th
 pip install rich
 ```
 
-Linux only (for the notification card and sound; all optional):
+On Ubuntu 23.04+ and Debian 12, `pip` refuses to install into the system Python (`externally-managed-environment`). Install `rich` with `apt` instead, together with the optional notification packages (card, plain-notification fallback and sound):
 
 ```bash
-sudo apt install python3-tk libnotify-bin pulseaudio-utils
+sudo apt install python3-rich python3-tk libnotify-bin pulseaudio-utils
 ```
 
-`python3-tk` draws the card, `libnotify-bin` provides the plain-notification fallback, and `pulseaudio-utils` provides `paplay` for the sound. Package names differ on other distributions.
+`python3-tk` draws the card, `libnotify-bin` provides the plain-notification fallback, and `pulseaudio-utils` provides `paplay` for the sound. All but `python3-rich` are optional. Package names differ on other distributions.
 
 ## Usage
 
@@ -61,15 +61,25 @@ python expresso.py --reset-history  # forget what it has learned
 
 Press `Ctrl+C` while scanning to stop and clean up any half-open tunnel. Once connected, pressing `Ctrl+C` closes the window while leaving the VPN connected.
 
-### 3. Linux Application Menu
+### 3. Menu Shortcut
 
-To start Expresso from the application menu with the ExpressVPN icon instead of a terminal command, run this once from the project folder:
+To start Expresso from the Start menu or application menu with the ExpressVPN icon, run the installer for your system once from the project folder. If the project folder moves, run it again.
+
+**Windows**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+```
+
+It creates `Expresso.lnk` in the Start menu, running `launch.py` through the `py` launcher, and uses the ExpressVPN icon when it finds one (a generic icon otherwise). Add `-Desktop` to also create a desktop shortcut. To pin it, right-click the entry in Start and choose **Pin to taskbar**. To remove it, delete `Expresso.lnk` from `%APPDATA%\Microsoft\Windows\Start Menu\Programs`.
+
+**Linux**
 
 ```bash
 bash install-linux.sh
 ```
 
-It writes `~/.local/share/applications/expresso.desktop`, pointing at this folder, and uses the ExpressVPN icon when it finds one (a generic VPN icon otherwise). If the project folder moves, run it again.
+It writes `~/.local/share/applications/expresso.desktop`, pointing at this folder, and uses the ExpressVPN icon when it finds one (a generic VPN icon otherwise). To pin it, right-click the entry in the application menu and choose **Add to Favorites**. To remove it, delete that `.desktop` file.
 
 On Linux the launcher starts the daemon with `systemctl start expressvpn-service` and falls back to opening `expressvpn-client`. If your install uses other names, edit `LINUX_SERVICES` and `LINUX_APP_NAMES` at the top of `launch.py`.
 
