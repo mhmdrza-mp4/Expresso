@@ -48,6 +48,8 @@ LINUX_APP_NAMES = ("expressvpn-client",)
 # Linux: `expressvpnctl background enable` lets the daemon work with NO desktop client at all.
 # The launcher turns it on every run. Only if that fails does it fall back to opening the client.
 LINUX_BACKGROUND_MODE = True
+LINUX_WINDOW_GUARD = True  # while the launcher runs, close any ExpressVPN window that shows up on screen
+LINUX_TRAY_WAIT = 10  # seconds to wait for the tray icon to register from the invisible client
 LINUX_TRAY_ICON = True  # also run the client invisibly (virtual display) just to get the tray icon
 LINUX_OPEN_CLIENT = True  # fallback when background mode is not available
 LINUX_CLIENT_WARMUP = 8  # seconds to wait after freshly opening the client, before scanning starts
@@ -535,10 +537,11 @@ def start_linux(step, tray_only=False):
     cmd = _find_client()
     if not cmd:
         return False
-    if LINUX_CLIENT_HIDDEN and _spawn_hidden(cmd, allow_visible=not tray_only):
+    if LINUX_CLIENT_HIDDEN and _spawn_hidden(cmd, allow_visible=not tray_only, verify_tray=tray_only):
         return True
     if tray_only:
-        return False  # tray icon only: never show a window for it
+        _open_then_close(cmd)  # no xvfb: normal start, window closed at once
+        return True
     return _spawn_visible(cmd)
 
 
@@ -550,46 +553,120 @@ def _spawn_visible(cmd):
     return True
 
 
-def _spawn_hidden(cmd, allow_visible=True):
-    """Run the client where no window can be seen. Returns at once; a thread picks the method.
+def _tray_registered(pids):
+    """True when one of these processes has put an icon in the tray (StatusNotifierItem).
 
-    1. xvfb-run: a private invisible X display (most reliable; sudo apt install xvfb).
-    2. Qt "offscreen" platform: the client runs but draws nothing.
-    3. Normal start, minimized (last resort, so ExpressVPN still comes up).
-    Each hidden method must stay alive LINUX_HIDDEN_CHECK seconds, otherwise the next one is tried.
+    Also True when it cannot be checked (no gdbus, no tray host): then there is nothing to fix.
     """
     import shutil
 
-    attempts = []
+    gdbus = shutil.which("gdbus")
+    if not gdbus:
+        return True
+    try:
+        out = subprocess.run(
+            [
+                gdbus, "call", "--session",
+                "--dest", "org.kde.StatusNotifierWatcher",
+                "--object-path", "/StatusNotifierWatcher",
+                "--method", "org.freedesktop.DBus.Properties.Get",
+                "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )  # fmt: skip
+    except (subprocess.TimeoutExpired, OSError):
+        return True
+    if out.returncode != 0:
+        return True
+    return any(f"StatusNotifierItem-{pid}-" in out.stdout for pid in pids)
+
+
+def _open_then_close(cmd):
+    """Normal start (the tray icon needs it); the window it opens is closed right away.
+
+    Closing the window leaves the client running in the tray.
+    """
+    if _spawn_detached(cmd):
+        threading.Thread(target=_window_guard, args=(25,), daemon=True).start()
+
+
+def _spawn_hidden(cmd, allow_visible=True, verify_tray=False):
+    """Run the client on a private invisible X display (xvfb-run), so no window reaches the screen.
+
+    Needs xvfb (sudo apt install xvfb). Returns False when xvfb-run is missing. Otherwise returns
+    at once and a thread checks the result:
+      * the client died within LINUX_HIDDEN_CHECK seconds -> normal start (minimized) if allow_visible
+      * verify_tray: no tray icon after LINUX_TRAY_WAIT seconds (a virtual display cannot show one on
+        some desktops) -> stop it and start normally, closing its window the moment it appears
+    The client's output goes to ~/.expresso/client.log for troubleshooting.
+    """
+    import shutil
+    import signal
+
     xvfb = shutil.which("xvfb-run")
-    if xvfb:
-        env = dict(os.environ, QT_QPA_PLATFORM="xcb")  # talk to the private display, not to Wayland
-        env.pop("WAYLAND_DISPLAY", None)
-        attempts.append(([xvfb, "-a"] + list(cmd), env))
-    attempts.append((list(cmd), dict(os.environ, QT_QPA_PLATFORM="offscreen")))
+    if not xvfb:
+        return False
+    env = dict(
+        os.environ,
+        QT_QPA_PLATFORM="xcb",  # use the private display, not Wayland
+        QT_QUICK_BACKEND="software",  # no GPU on a virtual display
+        LIBGL_ALWAYS_SOFTWARE="1",
+        QT_XCB_GL_INTEGRATION="none",
+    )
+    env.pop("WAYLAND_DISPLAY", None)
+    # xvfb-run defaults to a 640x480 8-bit screen, which Qt apps cannot start on
+    argv = [xvfb, "-a", "-s", "-screen 0 1280x800x24"] + list(cmd)
+
+    def pids():
+        try:
+            out = subprocess.run(["pgrep", "-f", cmd[0]], capture_output=True, text=True, timeout=3).stdout
+        except (subprocess.TimeoutExpired, OSError):
+            return []
+        return out.split()
 
     def run():
-        for argv, env in attempts:
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,  # survives this terminal closing
-                    env=env,
-                )
-            except OSError:
-                continue
-            deadline = time.monotonic() + LINUX_HIDDEN_CHECK
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    break  # died: try the next method
-                time.sleep(0.2)
-            else:
-                return  # still running: hidden start worked
-        if allow_visible:
-            _spawn_visible(cmd)
+        try:
+            log_dir = os.path.expanduser("~/.expresso")
+            os.makedirs(log_dir, exist_ok=True)
+            log = open(os.path.join(log_dir, "client.log"), "ab")
+        except OSError:
+            log = subprocess.DEVNULL
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,  # survives this terminal closing
+                env=env,
+            )
+        except OSError:
+            if allow_visible:
+                _spawn_visible(cmd)
+            return
+        started = time.monotonic()
+        while time.monotonic() - started < LINUX_HIDDEN_CHECK:
+            if proc.poll() is not None:
+                if allow_visible:
+                    _spawn_visible(cmd)
+                elif verify_tray:
+                    _open_then_close(cmd)
+                return
+            time.sleep(0.2)
+        if not verify_tray:
+            return
+        while time.monotonic() - started < LINUX_TRAY_WAIT:
+            if _tray_registered(pids()):
+                return  # icon is up, window is invisible: done
+            time.sleep(0.5)
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)  # no icon from the virtual display: do it the normal way
+        except OSError:
+            pass
+        time.sleep(1)
+        _open_then_close(cmd)
 
     threading.Thread(target=run, daemon=True).start()
     return True
@@ -719,6 +796,46 @@ def start_and_wait(ctl):
                 start_linux(1)
             used_fallback = True
         time.sleep(POLL)
+
+
+def _window_guard(duration=None):
+    """Linux (X11 / XWayland): close every ExpressVPN window that appears on the real screen.
+
+    Closing (not killing) makes the client hide to the tray and keep running. Needs xdotool, and
+    wmctrl for a clean close; without wmctrl the window is minimized instead.
+    """
+    import shutil
+
+    xdotool = shutil.which("xdotool")
+    wmctrl = shutil.which("wmctrl")
+    if not xdotool or not os.environ.get("DISPLAY"):
+        return
+    acted = {}
+    end = time.monotonic() + duration if duration else None
+    while end is None or time.monotonic() < end:
+        time.sleep(0.25)
+        for cls in LINUX_WINDOW_CLASSES:
+            try:
+                ids = subprocess.run(
+                    [xdotool, "search", "--onlyvisible", "--class", cls],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                ).stdout.split()
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            for wid in ids:
+                if time.monotonic() - acted.get(wid, -99.0) < 1.5:
+                    continue
+                acted[wid] = time.monotonic()
+                closed = False
+                try:
+                    if wmctrl:
+                        closed = subprocess.run([wmctrl, "-i", "-c", wid], capture_output=True, timeout=3).returncode == 0
+                    if not closed:
+                        subprocess.run([xdotool, "windowminimize", wid], capture_output=True, timeout=3)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
 
 
 def ensure_linux_backend(ctl):
@@ -861,6 +978,8 @@ def main():
         state = start_and_wait(ctl)
     if not IS_WIN:
         ensure_linux_backend(ctl)
+        if LINUX_WINDOW_GUARD:
+            threading.Thread(target=_window_guard, daemon=True).start()
 
     if state.lower() == "disconnected":
         os.environ["EXPRESSO_ASSUME_CLEAN"] = (
