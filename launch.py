@@ -42,6 +42,21 @@ LINUX_CTL_PATHS = (
 )
 LINUX_SERVICES = ("expressvpn-service", "expressvpnd")
 LINUX_APP_NAMES = ("expressvpn-client",)
+# Linux: when ExpressVPN is not running, open its desktop client in the background (minimized).
+# Expresso never closes the client, so the next run finds the CLI ready right away.
+# Minimizing needs xdotool on X11 / XWayland (sudo apt install xdotool); it is best effort.
+# Linux: `expressvpnctl background enable` lets the daemon work with NO desktop client at all.
+# The launcher turns it on every run. Only if that fails does it fall back to opening the client.
+LINUX_BACKGROUND_MODE = True
+LINUX_TRAY_ICON = True  # also run the client invisibly (virtual display) just to get the tray icon
+LINUX_OPEN_CLIENT = True  # fallback when background mode is not available
+LINUX_CLIENT_WARMUP = 8  # seconds to wait after freshly opening the client, before scanning starts
+LINUX_CLIENT_HIDDEN = True  # run the client with no window at all (Qt "offscreen"); falls back to minimized
+LINUX_HIDDEN_CHECK = 4  # seconds the hidden client must stay alive, otherwise the fallback is used
+LINUX_CLIENT_MINIMIZED = True
+LINUX_CLIENT_CMD = ""  # set to override auto-detection, e.g. "/opt/expressvpn/bin/expressvpn-client"
+LINUX_WINDOW_CLASSES = ("expressvpn",)  # window class(es) xdotool looks for
+LINUX_MINIMIZE_TIMEOUT = 30  # seconds to wait for the client window to appear
 PASSTHROUGH_FLAGS = ("--demo", "--reset-history", "-h", "--help")
 
 # Draw a lightweight logo the moment Python starts, while the heavy imports load.
@@ -490,7 +505,7 @@ def _spawn_detached(cmd):
         return False
 
 
-def start_linux(step):
+def start_linux(step, tray_only=False):
     """Linux counterpart of "open the ExpressVPN app". The CLI only answers while the daemon runs.
 
     step 0: ask systemd to start the daemon (never prompts for a password).
@@ -515,14 +530,159 @@ def start_linux(step):
                 return True
         return False
 
+    if _client_running():
+        return True  # already open (e.g. in the tray): never start a second one
+    cmd = _find_client()
+    if not cmd:
+        return False
+    if LINUX_CLIENT_HIDDEN and _spawn_hidden(cmd, allow_visible=not tray_only):
+        return True
+    if tray_only:
+        return False  # tray icon only: never show a window for it
+    return _spawn_visible(cmd)
+
+
+def _spawn_visible(cmd):
+    if not _spawn_detached(cmd):
+        return False
+    if LINUX_CLIENT_MINIMIZED:
+        threading.Thread(target=_minimize_client_window, daemon=True).start()
+    return True
+
+
+def _spawn_hidden(cmd, allow_visible=True):
+    """Run the client where no window can be seen. Returns at once; a thread picks the method.
+
+    1. xvfb-run: a private invisible X display (most reliable; sudo apt install xvfb).
+    2. Qt "offscreen" platform: the client runs but draws nothing.
+    3. Normal start, minimized (last resort, so ExpressVPN still comes up).
+    Each hidden method must stay alive LINUX_HIDDEN_CHECK seconds, otherwise the next one is tried.
+    """
+    import shutil
+
+    attempts = []
+    xvfb = shutil.which("xvfb-run")
+    if xvfb:
+        env = dict(os.environ, QT_QPA_PLATFORM="xcb")  # talk to the private display, not to Wayland
+        env.pop("WAYLAND_DISPLAY", None)
+        attempts.append(([xvfb, "-a"] + list(cmd), env))
+    attempts.append((list(cmd), dict(os.environ, QT_QPA_PLATFORM="offscreen")))
+
+    def run():
+        for argv, env in attempts:
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,  # survives this terminal closing
+                    env=env,
+                )
+            except OSError:
+                continue
+            deadline = time.monotonic() + LINUX_HIDDEN_CHECK
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break  # died: try the next method
+                time.sleep(0.2)
+            else:
+                return  # still running: hidden start worked
+        if allow_visible:
+            _spawn_visible(cmd)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def _find_client():
+    """Command (list) that opens the ExpressVPN desktop client, or None."""
+    import glob
+    import shlex
+    import shutil
+
+    if LINUX_CLIENT_CMD:
+        return shlex.split(LINUX_CLIENT_CMD)
     app = next((p for p in APP_CANDIDATES if os.path.isfile(p)), None)
     if app:
-        return _spawn_detached([app])
+        return [app]
     for name in LINUX_APP_NAMES:
         exe = shutil.which(name)
         if exe:
-            return _spawn_detached([exe])
+            return [exe]
+    for pattern in ("/opt/expressvpn*/bin/*client*", "/opt/expressvpn*/*client*", "/opt/expressvpn*/expressvpn"):
+        for path in sorted(glob.glob(pattern)):
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return [path]
+    # last resort: the Exec= line of the app's own menu entry
+    for folder in ("/usr/share/applications", os.path.expanduser("~/.local/share/applications")):
+        for entry in sorted(glob.glob(os.path.join(folder, "*[Ee]xpress[Vv][Pp][Nn]*.desktop"))):
+            try:
+                with open(entry, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("Exec="):
+                            parts = [a for a in shlex.split(line[5:].strip()) if not a.startswith("%")]
+                            if parts:
+                                return parts
+                            break
+            except OSError:
+                continue
+    return None
+
+
+def _client_running():
+    import shutil
+
+    pgrep = shutil.which("pgrep")
+    if not pgrep:
+        return False
+    for name in LINUX_APP_NAMES:
+        try:
+            if subprocess.run([pgrep, "-f", name], capture_output=True, timeout=3).returncode == 0:
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     return False
+
+
+def _minimize_client_window():
+    """Best effort (X11 / XWayland): minimize the ExpressVPN window as soon as it appears."""
+    import shutil
+
+    xdotool = shutil.which("xdotool")
+    if not xdotool or not os.environ.get("DISPLAY"):
+        return
+    seen = set()
+    quiet_since = None
+    deadline = time.monotonic() + LINUX_MINIMIZE_TIMEOUT
+    while time.monotonic() < deadline:
+        fresh = False
+        for cls in LINUX_WINDOW_CLASSES:
+            try:
+                found = subprocess.run(
+                    [xdotool, "search", "--onlyvisible", "--class", cls],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                ).stdout.split()
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            for wid in found:
+                if wid in seen:
+                    continue
+                seen.add(wid)
+                fresh = True
+                try:
+                    subprocess.run([xdotool, "windowminimize", wid], capture_output=True, timeout=3)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        if seen and not fresh:
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= 2:
+                return  # minimized, and no further windows showed up
+        else:
+            quiet_since = None
+        time.sleep(0.2)
 
 
 def start_and_wait(ctl):
@@ -541,7 +701,7 @@ def start_and_wait(ctl):
             start_via_start_menu()
             used_fallback = True
     else:
-        start_linux(0)
+        start_linux(0)  # daemon (silent, no password prompt)
 
     started = time.monotonic()
     while True:
@@ -559,6 +719,34 @@ def start_and_wait(ctl):
                 start_linux(1)
             used_fallback = True
         time.sleep(POLL)
+
+
+def ensure_linux_backend(ctl):
+    """Make the daemon able to connect before Expresso starts scanning.
+
+    The daemon answers the CLI all the time, but refuses to connect ("Cannot connect - start the
+    ExpressVPN client ...") until it is activated. Scanning in that state would reject every server.
+    """
+    if LINUX_BACKGROUND_MODE:
+        try:
+            done = subprocess.run([ctl, "background", "enable"], capture_output=True, timeout=10)
+            if done.returncode == 0:
+                if LINUX_TRAY_ICON:
+                    start_linux(1, tray_only=True)  # no-op when the client is already running
+                return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    if not LINUX_OPEN_CLIENT:
+        return
+    fresh = not _client_running()
+    set_status("starting ExpressVPN client ...")
+    if start_linux(1) and fresh:
+        time.sleep(LINUX_CLIENT_WARMUP)  # the client needs a moment to activate the daemon
+    elif not fresh:
+        pass
+    else:
+        set_status("ExpressVPN client not found - open it by hand (see LINUX_CLIENT_CMD)")
+        time.sleep(2)
 
 
 def preload():
@@ -671,6 +859,8 @@ def main():
 
     if not state:
         state = start_and_wait(ctl)
+    if not IS_WIN:
+        ensure_linux_backend(ctl)
 
     if state.lower() == "disconnected":
         os.environ["EXPRESSO_ASSUME_CLEAN"] = (
