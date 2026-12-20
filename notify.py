@@ -565,7 +565,16 @@ def _show_toast_linux(location):
     body = f"Server: {location}" if location else "Secure tunnel established"
     cmd = None
     if shutil.which("notify-send"):
-        cmd = ["notify-send", "-a", "Expresso", "-u", "critical", "-t", "6000", "-i", "network-vpn", title, body]
+        cmd = [
+            "notify-send",
+            "-a", "Expresso",
+            "-u", "normal",
+            "-h", "int:transient:1",
+            "-t", "1500",
+            "-i", "network-vpn",
+            title,
+            body,
+        ]
     elif shutil.which("kdialog"):
         cmd = ["kdialog", "--title", title, "--passivepopup", body, "6"]
     if cmd:
@@ -579,6 +588,7 @@ def _show_toast_linux(location):
             )
         except Exception:  # noqa: BLE001
             pass
+
 
 
 def _show_toast(location):
